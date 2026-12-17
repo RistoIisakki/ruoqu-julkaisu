@@ -1,0 +1,128 @@
+# Julkaisuportti (tietoturvatesti 24.11.2026, P-01; perustaja 15.12.2026): tämä tiedosto kuuluu ERILLISEEN julkiseen
+# repoon RistoIisakki/ruoqu-julkaisu polkuun .github/workflows/julkaise.yml. Kaikki julkaisut (OTA, iOS, Android)
+# tehdään vain täältä, ja jokainen ajo pysähtyy ympäristöön `tuotanto`, jonka hyväksyjä on perustaja (GitHubin
+# "required reviewers" on maksuton julkisissa repoissa). Julkaisuavaimet (EXPO_TOKEN, App Store Connect -avain) ovat
+# vain tämän ympäristön salaisuuksia, joten push Ruoqu-repoon ei voi julkaista mitään eikä paljastaa avaimia.
+# Käynnistys (Claude): gh workflow run julkaise.yml -R RistoIisakki/ruoqu-julkaisu -f laji=ota -f commit=<sha>
+# Repo on julkinen: lokeihin ei tulosteta salaisuuksia, asennuslinkkejä eikä ympäristömuuttujia.
+name: Julkaise
+
+on:
+  workflow_dispatch:
+    inputs:
+      laji:
+        description: Mitä julkaistaan
+        type: choice
+        required: true
+        options: [ota, ota-netvisor, ios, ios-netvisor, android-play, android-asennus, funktio-suora-siirto]
+      commit:
+        description: Ruoqu-repon commit (40 merkkiä), joka julkaistaan
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: julkaise-${{ inputs.laji }}
+  cancel-in-progress: false
+
+jobs:
+  julkaise:
+    runs-on: ubuntu-latest
+    environment: tuotanto          # odottaa perustajan hyväksyntää ennen kuin yksikään salaisuus on käytössä
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: sovellus
+    env:
+      LAJI: ${{ inputs.laji }}
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Tarkista syöte
+        working-directory: .
+        run: echo "$COMMIT" | grep -Eq '^[0-9a-f]{40}$' || { echo "Virheellinen commit"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with:
+          repository: RistoIisakki/Ruoqu
+          ref: ${{ inputs.commit }}
+          token: ${{ secrets.RUOQU_LUKU }}       # hienojakoinen tunnus: vain Ruoqu-repon sisällön luku
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020   # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sovellus/package-lock.json
+      - if: startsWith(inputs.laji, 'android')
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00   # v4.7.1
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - name: Testit ennen julkaisua
+        run: |
+          npx tsc --noEmit
+          for f in testit/*.test.ts; do case "$f" in *perustuote*) continue;; esac; npx -y tsx@4 "$f"; done
+      - name: Sovelluspäivitys (OTA)
+        if: startsWith(inputs.laji, 'ota')
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          KANAVA=$([ "$LAJI" = ota-netvisor ] && echo netvisor || echo v0-1)
+          VERSIO=$(jq -r .expo.version app.json)
+          npx -y eas-cli@27.11.0 update --branch "$KANAVA" --environment preview --platform all \
+            --message "v$VERSIO (${COMMIT:0:7})" --non-interactive > /tmp/ota.log 2>&1 \
+            && echo "Julkaistu v$VERSIO kanavalle $KANAVA" || { tail -20 /tmp/ota.log; exit 1; }
+      - name: Android (AAB Google Playhin tai APK sisäiseen jakeluun)
+        if: startsWith(inputs.laji, 'android')
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          PROFIILI=$([ "$LAJI" = android-play ] && echo production || echo android-testi)
+          npx -y eas-cli@27.11.0 build --platform android --profile "$PROFIILI" --non-interactive --wait --json > /tmp/build.json
+          # Linkki löytyy expo.dev:stä; julkiseen lokiin vain tila ja versio.
+          jq -r '.[0] | "Tila: \(.status), versio \(.appVersion) (\(.appBuildVersion))"' /tmp/build.json
+      - name: iOS (TestFlight)
+        if: startsWith(inputs.laji, 'ios')
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          EXPO_ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          EXPO_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          EXPO_APPLE_TEAM_TYPE: INDIVIDUAL
+          EXPO_NO_CAPABILITY_SYNC: '1'
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          PROFIILI=$([ "$LAJI" = ios-netvisor ] && echo netvisor || echo production)
+          RYHMA=$([ "$LAJI" = ios-netvisor ] && echo 'Netvisor kehitys' || echo 'Ruoqu Tiimi')
+          umask 077
+          printf '%s\n' "$ASC_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+          export EXPO_ASC_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$RUNNER_TEMP/AuthKey.p8"' EXIT
+          npm i -g eas-cli@27.11.0 >/dev/null
+          eas build --platform ios --profile "$PROFIILI" --non-interactive --wait > /tmp/ios.log 2>&1 || { tail -30 /tmp/ios.log; exit 1; }
+          SOVELLUS_ID=$(node ../.github/skriptit/asc-sovellus-id.mjs fi.ruoqu.app)
+          jq --arg p "$EXPO_ASC_API_KEY_PATH" --arg k "$EXPO_ASC_KEY_ID" --arg i "$EXPO_ASC_ISSUER_ID" --arg a "$SOVELLUS_ID" \
+            '.submit.production.ios += {ascApiKeyPath: $p, ascApiKeyId: $k, ascApiKeyIssuerId: $i, ascAppId: $a}' eas.json > eas.tmp && mv eas.tmp eas.json
+          node ../.github/skriptit/asc-ryhma.mjs fi.ruoqu.app jakelu-pois
+          eas build:list --platform ios --build-profile "$PROFIILI" --status finished --limit 1 --json --non-interactive > build.json
+          BUILD_ID=$(jq -r '.[0].id' build.json); BUILD_NRO=$(jq -r '.[0].appBuildVersion' build.json)
+          eas submit --platform ios --profile production --id "$BUILD_ID" --non-interactive --wait > /tmp/submit.log 2>&1 || { tail -30 /tmp/submit.log; exit 1; }
+          echo "Build $BUILD_NRO lähetetty TestFlightiin"
+          node ../.github/skriptit/asc-ryhma.mjs fi.ruoqu.app lisaa "$RYHMA" "$BUILD_NRO" \
+            || echo "Ryhmään lisäys epäonnistui: lisää build $BUILD_NRO ryhmään \"$RYHMA\" käsin App Store Connectissa."
+      # Palvelinfunktio suora-siirto (17.12.2026): ketjujen ostotiedostojen tuonti. Tunnus SUPABASE_ACCESS_TOKEN on rajattu
+      # (Edge Functions luku ja kirjoitus, projektilistan luku). Funktion oma tunnistus on otsake x-ruoqu-avain.
+      - if: inputs.laji == 'funktio-suora-siirto'
+        uses: denoland/setup-deno@e95548e56dfa95d4e1a28d6f422fafe75c4c26fb   # v2.0.3
+        with:
+          deno-version: v2.x
+      - name: Palvelinfunktio suora-siirto
+        if: inputs.laji == 'funktio-suora-siirto'
+        working-directory: .
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          (cd supabase/functions && deno test --allow-env --allow-net --allow-read suora-siirto/ valtakirja/)
+          npx -y supabase@3.7.0 functions deploy suora-siirto --remote=vcidjkqzqjodljjlyixv --no-verify-jwt --use-api --yes > /tmp/funktio.log 2>&1 \
+            && echo "Funktio suora-siirto julkaistu (${COMMIT:0:7})" || { tail -20 /tmp/funktio.log; exit 1; }
