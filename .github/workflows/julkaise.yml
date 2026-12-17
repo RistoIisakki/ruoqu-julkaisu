@@ -3,9 +3,12 @@
 # tehdään vain täältä, ja jokainen ajo pysähtyy ympäristöön `tuotanto`, jonka hyväksyjä on perustaja (GitHubin
 # "required reviewers" on maksuton julkisissa repoissa). Julkaisuavaimet (EXPO_TOKEN, App Store Connect -avain) ovat
 # vain tämän ympäristön salaisuuksia, joten push Ruoqu-repoon ei voi julkaista mitään eikä paljastaa avaimia.
-# Käynnistys (Claude): gh workflow run julkaise.yml -R RistoIisakki/ruoqu-julkaisu -f laji=ota -f commit=<sha>
+# Käynnistys (Claude): gh api -X POST repos/RistoIisakki/ruoqu-julkaisu/actions/workflows/julkaise.yml/dispatches
+#   -f ref=main -f 'inputs[laji]=ota' -f 'inputs[commit]=<sha>'
 # Repo on julkinen: lokeihin ei tulosteta salaisuuksia, asennuslinkkejä eikä ympäristömuuttujia.
 name: Julkaise
+# Hyväksyjä näkee ajon nimestä, mitä ja minkä commitin julkaisee (hyökkäystesti 17.12.2026, E2).
+run-name: Julkaise ${{ inputs.laji }} ${{ inputs.commit }}
 
 on:
   workflow_dispatch:
@@ -41,13 +44,22 @@ jobs:
     steps:
       - name: Tarkista syöte
         working-directory: .
-        run: echo "$COMMIT" | grep -Eq '^[0-9a-f]{40}$' || { echo "Virheellinen commit"; exit 1; }
+        shell: bash
+        # Koko syöte tasan 40 heksamerkkiä (grep hyväksyi rivinvaihdolla jatketun syötteen; E6).
+        run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "Virheellinen commit"; exit 1; }'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
         with:
           repository: RistoIisakki/Ruoqu
           ref: ${{ inputs.commit }}
           token: ${{ secrets.RUOQU_LUKU }}       # hienojakoinen tunnus: vain Ruoqu-repon sisällön luku
           persist-credentials: false
+          fetch-depth: 0                          # haarat mukaan, jotta commitin haara voidaan tarkistaa
+      - name: Commit on julkaisuhaarassa
+        working-directory: .
+        # Vain kehitys-, netvisor- tai main-haaran commit kelpaa, ei minkä tahansa haaran (E2).
+        run: |
+          git branch -r --contains "$COMMIT" | grep -Eq '^\s*origin/(kehitys|netvisor|main)$' \
+            || { echo "Commit ei ole haarassa kehitys, netvisor tai main"; exit 1; }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020   # v4
         with:
           node-version: 22
@@ -62,7 +74,7 @@ jobs:
       - name: Testit ennen julkaisua
         run: |
           npx tsc --noEmit
-          for f in testit/*.test.ts; do case "$f" in *perustuote*) continue;; esac; npx -y tsx@4 "$f"; done
+          for f in testit/*.test.ts; do case "$f" in *perustuote*) continue;; esac; npx -y tsx@4.23.12 "$f"; done
       - name: Sovelluspäivitys (OTA)
         if: startsWith(inputs.laji, 'ota')
         env:
@@ -79,7 +91,9 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         run: |
           PROFIILI=$([ "$LAJI" = android-play ] && echo production || echo android-testi)
-          npx -y eas-cli@27.11.0 build --platform android --profile "$PROFIILI" --non-interactive --wait --json > /tmp/build.json
+          # stderr ei julkiseen lokiin (voi sisältää asennuslinkin; E7).
+          npx -y eas-cli@27.11.0 build --platform android --profile "$PROFIILI" --non-interactive --wait --json > /tmp/build.json 2>/tmp/build.err \
+            || { echo "Android-build epäonnistui: katso loki expo.dev:stä"; exit 1; }
           # Linkki löytyy expo.dev:stä; julkiseen lokiin vain tila ja versio.
           jq -r '.[0] | "Tila: \(.status), versio \(.appVersion) (\(.appBuildVersion))"' /tmp/build.json
       - name: iOS (TestFlight)
@@ -116,13 +130,17 @@ jobs:
       - if: inputs.laji == 'funktio-suora-siirto'
         uses: denoland/setup-deno@e95548e56dfa95d4e1a28d6f422fafe75c4c26fb   # v2.0.3
         with:
-          deno-version: v2.x
+          deno-version: v2.1.4
+      # Testit omassa askeleessaan ilman julkaisutunnusta (E3): testikoodi ei näe SUPABASE_ACCESS_TOKENia.
+      - name: Palvelinfunktion testit
+        if: inputs.laji == 'funktio-suora-siirto'
+        working-directory: supabase/functions
+        run: deno test --allow-env --allow-net --allow-read suora-siirto/ valtakirja/
       - name: Palvelinfunktio suora-siirto
         if: inputs.laji == 'funktio-suora-siirto'
         working-directory: .
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
-          (cd supabase/functions && deno test --allow-env --allow-net --allow-read suora-siirto/ valtakirja/)
           npx -y supabase@3.7.0 functions deploy suora-siirto --remote=vcidjkqzqjodljjlyixv --no-verify-jwt --use-api --yes > /tmp/funktio.log 2>&1 \
             && echo "Funktio suora-siirto julkaistu (${COMMIT:0:7})" || { tail -20 /tmp/funktio.log; exit 1; }
